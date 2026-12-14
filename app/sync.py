@@ -13,7 +13,55 @@ from app.unifi_adapter import UnifiAdapter, UnifiClient, UnifiError, UnifiNetwor
 log = logging.getLogger("ipam.sync")
 
 
+def _adopt_stale_vlans(conn: sqlite3.Connection, nets: list[UnifiNetwork]) -> None:
+    """Keep one VLAN row per network when UniFi gives a network a new id.
+
+    UniFi can hand a network a new _id (a restored backup, a re-created network). Keyed on
+    that id alone, the sync would add a second row for the subnet and leave the planned
+    ranges on the old one. A row whose id UniFi no longer reports, with the subnet of a
+    live network, is that network: it takes the new id. If both rows already exist, the
+    older one is kept (its id is in links and ignored checks) and the other is folded in.
+    """
+    live = {n.unifi_id for n in nets}
+    for n in nets:
+        rows = conn.execute(
+            "SELECT id, unifi_id FROM vlan WHERE unifi_id = ? OR subnet = ? ORDER BY id",
+            (n.unifi_id, n.subnet),
+        ).fetchall()
+        stale = [r for r in rows if r["unifi_id"] not in live]
+        if not stale:
+            continue
+        current = [r for r in rows if r["unifi_id"] == n.unifi_id]
+        keep = stale[0]["id"]
+        for r in current + stale[1:]:
+            _fold_vlan(conn, r["id"], into=keep)
+        conn.execute("UPDATE vlan SET unifi_id = ? WHERE id = ?", (n.unifi_id, keep))
+        conn.executemany(
+            "UPDATE device SET vlan_unifi_id = ? WHERE vlan_unifi_id = ?",
+            [(n.unifi_id, r["unifi_id"]) for r in stale],
+        )
+
+
+def _fold_vlan(conn: sqlite3.Connection, old: int, *, into: int) -> None:
+    """Move what this app keeps for VLAN row old onto row into, then delete old.
+    A range whose name is already taken on the kept row is dropped with old."""
+    conn.execute(
+        "UPDATE ip_range SET vlan_id = ? WHERE vlan_id = ? "
+        "AND name NOT IN (SELECT name FROM ip_range WHERE vlan_id = ?)",
+        (into, old, into),
+    )
+    conn.execute(
+        "UPDATE OR IGNORE check_ignore SET subject = ? || substr(subject, ?) "
+        "WHERE kind = 'dup' AND subject LIKE ?",
+        (str(into), len(str(old)) + 1, f"{old}:%"),
+    )
+    conn.execute("DELETE FROM check_ignore WHERE kind = 'dup' AND subject LIKE ?", (f"{old}:%",))
+    conn.execute("DELETE FROM vlan WHERE id = ?", (old,))
+
+
 def write_networks(conn: sqlite3.Connection, nets: Iterable[UnifiNetwork]) -> None:
+    nets = list(nets)
+    _adopt_stale_vlans(conn, nets)
     conn.executemany(
         """
         INSERT INTO vlan (unifi_id, name, vlan_tag, subnet, gateway, dhcp_start, dhcp_end)
